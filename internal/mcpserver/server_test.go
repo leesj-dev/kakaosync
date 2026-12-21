@@ -1,0 +1,96 @@
+package mcpserver
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"kakaosync/internal/model"
+	"kakaosync/internal/store"
+)
+
+func TestMCPToolsEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	const (
+		chatID int64 = 183920495820394812
+		logID1 int64 = 4000399172747614212
+		logID2 int64 = 4000399172747614299
+	)
+	now := time.Now().UTC()
+	_, _ = st.UpsertChats(ctx, []model.Chat{
+		{ID: chatID, Type: "MultiChat", DisplayName: "프로젝트방", MemberCount: 4, LastMessageAt: now.Format(time.RFC3339)},
+	}, now)
+	_, _, _ = st.UpsertMessages(ctx, []model.Message{
+		{LogID: logID1, ChatID: chatID, SenderID: 1, Sender: "영희", Text: "내일 오전 미팅 자료 공유합니다", MessageType: 1, Timestamp: now.Add(-10 * time.Minute).Format(time.RFC3339)},
+		{LogID: logID2, ChatID: chatID, SenderID: 2, Sender: "Me", Text: "확인했어요!", MessageType: 1, Timestamp: now.Add(-5 * time.Minute).Format(time.RFC3339), IsFromMe: true},
+	}, now)
+
+	srv := NewServer(st, "test")
+	tServer, tClient := mcp.NewInMemoryTransports()
+	serverSession, err := srv.Connect(ctx, tServer, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer func() { _ = serverSession.Close() }()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, tClient, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+
+	listRes, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("list tools: %v", err)
+	}
+	if len(listRes.Tools) != 5 {
+		t.Fatalf("expected 5 tools, got %d", len(listRes.Tools))
+	}
+
+	searchRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "search_messages",
+		Arguments: map[string]any{"query": "미팅 자료", "chat_id": "183920495820394812"},
+	})
+	if err != nil || searchRes.IsError {
+		t.Fatalf("search_messages failed: err=%v res=%+v", err, searchRes)
+	}
+	tc, ok := searchRes.Content[0].(*mcp.TextContent)
+	if !ok || !strings.Contains(tc.Text, "영희") || !strings.Contains(tc.Text, "프로젝트방") || !strings.Contains(tc.Text, "4000399172747614212") {
+		t.Fatalf("unexpected search output (64-bit ID precision check): %+v", searchRes.Content)
+	}
+
+	// Verify exact pagination with 64-bit before_log_id
+	pageRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_messages",
+		Arguments: map[string]any{"chat_id": "183920495820394812", "before_log_id": "4000399172747614299"},
+	})
+	if err != nil || pageRes.IsError {
+		t.Fatalf("get_messages failed: err=%v res=%+v", err, pageRes)
+	}
+	ptc := pageRes.Content[0].(*mcp.TextContent)
+	if !strings.Contains(ptc.Text, "4000399172747614212") || strings.Contains(ptc.Text, "4000399172747614299") {
+		t.Fatalf("unexpected pagination output: %s", ptc.Text)
+	}
+
+	statusRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_sync_status",
+		Arguments: map[string]any{},
+	})
+	if err != nil || statusRes.IsError {
+		t.Fatalf("get_sync_status failed: err=%v res=%+v", err, statusRes)
+	}
+	stc := statusRes.Content[0].(*mcp.TextContent)
+	if !strings.Contains(stc.Text, `"max_log_id":"4000399172747614299"`) {
+		t.Fatalf("expected exact string max_log_id, got: %s", stc.Text)
+	}
+}

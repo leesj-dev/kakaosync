@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.kakaosync.server</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/YOU/.local/bin/kakaomcp</string>
+    <string>--db</string>
+    <string>/Users/YOU/.kakaosync/kakaosync.db</string>
+    <string>--ingest-addr</string>
+    <string>100.x.y.z:8787</string>
+    <string>--mcp-addr</string>
+    <string>127.0.0.1:8788</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>KAKAOSYNC_INGEST_TOKEN</key>
+    <string>CHANGE_ME_INGEST_TOKEN</string>
+    <key>KAKAOSYNC_PUBLIC_URL</key>
+    <string>https://kakao-mcp.example.com</string>
+    <key>KAKAOSYNC_GOOGLE_CLIENT_ID</key>
+    <string>CHANGE_ME.apps.googleusercontent.com</string>
+    <key>KAKAOSYNC_GOOGLE_CLIENT_SECRET</key>
+    <string>CHANGE_ME_SECRET</string>
+    <key>KAKAOSYNC_ALLOWED_EMAILS</key>
+    <string>you@example.com</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/YOU/.kakaosync/kakaomcp.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/YOU/.kakaosync/kakaomcp.err.log</string>
+</dict>
+</plist>

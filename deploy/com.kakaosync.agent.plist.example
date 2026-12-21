@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.kakaosync.agent</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/YOU/.local/bin/kakaosync</string>
+    <string>--server</string>
+    <string>http://100.x.y.z:8787</string>
+    <string>--kakaocli</string>
+    <string>/Users/YOU/.local/bin/kakaocli</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>KAKAOSYNC_INGEST_TOKEN</key>
+    <string>CHANGE_ME_INGEST_TOKEN</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/YOU/.kakaosync/kakaosync.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/YOU/.kakaosync/kakaosync.err.log</string>
+</dict>
+</plist>
