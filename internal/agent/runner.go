@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"os/exec"
 	"strconv"
@@ -190,7 +191,7 @@ func (r *Runner) tailOnce(ctx context.Context, startLogID int64) error {
 				r.log.Printf("skip invalid NDJSON line: %v", err)
 				continue
 			}
-			if m.LogID <= 0 {
+			if m.LogID <= 0 || m.LogID == math.MaxInt64 {
 				continue
 			}
 			select {
