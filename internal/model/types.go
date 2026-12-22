@@ -1,5 +1,31 @@
 package model
 
+import (
+	"math"
+	"time"
+)
+
+// PlaceholderLogID is the log_id KakaoTalk gives a message until the server
+// assigns the real one. Storing it would pin the sync cursor to the maximum.
+const PlaceholderLogID = math.MaxInt64
+
+// UnknownChatName is what kakaocli reports for a chat it cannot name.
+const UnknownChatName = "(unknown)"
+
+// deletedTypeFlag is added to a message's type when its sender deletes it.
+const deletedTypeFlag = 1 << 14
+
+// ValidLogID reports whether id identifies a stored message.
+func ValidLogID(id int64) bool {
+	return id > 0 && id != PlaceholderLogID
+}
+
+// LogIDSpan converts a duration to the matching distance between log IDs:
+// log_id >> 23 counts milliseconds.
+func LogIDSpan(d time.Duration) int64 {
+	return d.Milliseconds() << 23
+}
+
 // Message matches the NDJSON output of `kakaocli sync --follow`.
 type Message struct {
 	Type        string `json:"type,omitempty"`
@@ -12,6 +38,11 @@ type Message struct {
 	MessageType int    `json:"message_type"`
 	Timestamp   string `json:"timestamp"`
 	IsFromMe    bool   `json:"is_from_me"`
+}
+
+// IsDeleted reports whether the sender deleted the message for everyone.
+func (m Message) IsDeleted() bool {
+	return m.MessageType&deletedTypeFlag != 0
 }
 
 // Chat matches the JSON output of `kakaocli chats --json`.
@@ -36,6 +67,7 @@ type CursorResponse struct {
 type IngestMessagesResponse struct {
 	Received int   `json:"received"`
 	Inserted int   `json:"inserted"`
+	Updated  int   `json:"updated"`
 	MaxLogID int64 `json:"max_log_id"`
 }
 
@@ -44,18 +76,13 @@ type IngestChatsResponse struct {
 	Upserted int `json:"upserted"`
 }
 
-// SearchResult wraps a message matched by search along with resolved chat name.
-type SearchResult struct {
-	Message
-	Snippet string `json:"snippet,omitempty"`
-}
-
 // SyncStatus summarizes archive health for MCP tools.
 type SyncStatus struct {
 	MaxLogID     int64  `json:"max_log_id"`
 	MessageCount int64  `json:"message_count"`
 	ChatCount    int64  `json:"chat_count"`
 	LastSyncedAt string `json:"last_synced_at,omitempty"`
+	AgentSeenAt  string `json:"agent_seen_at,omitempty"`
 	OldestAt     string `json:"oldest_message_at,omitempty"`
 	NewestAt     string `json:"newest_message_at,omitempty"`
 }

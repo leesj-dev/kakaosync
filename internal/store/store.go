@@ -32,7 +32,9 @@ func Open(path string) (*Store, error) {
 		if strings.Contains(path, "?") {
 			sep = "&"
 		}
-		dsn = path + sep + "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+		// Every transaction here writes. Taking the write lock up front lets busy_timeout
+		// queue them; upgrading from a read snapshot fails at once with SQLITE_BUSY.
+		dsn = path + sep + "_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
 	}
 
 	db, err := sql.Open("sqlite", dsn)
@@ -101,7 +103,8 @@ CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages WHEN old.text 
 	INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', old.log_id, old.text);
 END;
 
-CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF text ON messages BEGIN
+DROP TRIGGER IF EXISTS messages_au;
+CREATE TRIGGER messages_au AFTER UPDATE OF text ON messages WHEN old.text IS NOT new.text BEGIN
 	INSERT INTO messages_fts(messages_fts, rowid, text)
 		SELECT 'delete', old.log_id, old.text WHERE old.text != '';
 	INSERT INTO messages_fts(rowid, text)
@@ -164,79 +167,135 @@ CREATE INDEX IF NOT EXISTS idx_oauth_tokens_expires ON oauth_tokens(expires_at);
 	return err
 }
 
-// UpsertMessages inserts a batch of messages idempotently keyed by log_id.
-// Returns the number of newly inserted rows and the current max log_id.
-func (s *Store) UpsertMessages(ctx context.Context, msgs []model.Message, now time.Time) (int, int64, error) {
-	if len(msgs) == 0 {
-		cur, err := s.Cursor(ctx)
-		if err != nil {
-			return 0, 0, err
-		}
-		return 0, cur.MaxLogID, nil
-	}
+// UpsertResult reports what UpsertMessages changed.
+type UpsertResult struct {
+	Inserted int
+	Updated  int
+	MaxLogID int64
+}
 
+// UpsertMessages stores a batch of messages keyed by log_id. Sending a message
+// again is a no-op unless its content changed. An empty name or text never
+// replaces a known one, so a later, less complete read cannot erase history.
+func (s *Store) UpsertMessages(ctx context.Context, msgs []model.Message, now time.Time) (UpsertResult, error) {
+	var out UpsertResult
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, 0, err
+		return out, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	stmt, err := tx.PrepareContext(ctx, `
-		INSERT OR IGNORE INTO messages
+	insert, err := tx.PrepareContext(ctx, `
+		INSERT INTO messages
 			(log_id, chat_id, chat_name, sender_id, sender, text, message_type, timestamp, is_from_me, ingested_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+		ON CONFLICT(log_id) DO NOTHING
 	`)
 	if err != nil {
-		return 0, 0, err
+		return out, err
 	}
-	defer func() { _ = stmt.Close() }()
+	defer func() { _ = insert.Close() }()
+
+	update, err := tx.PrepareContext(ctx, `
+		UPDATE messages SET
+			chat_id = ?2,
+			chat_name = COALESCE(NULLIF(?3, ''), chat_name),
+			sender_id = ?4,
+			sender = COALESCE(NULLIF(?5, ''), sender),
+			text = COALESCE(NULLIF(?6, ''), text),
+			message_type = ?7,
+			timestamp = ?8,
+			is_from_me = ?9
+		WHERE log_id = ?1 AND (
+			chat_id != ?2 OR sender_id != ?4 OR message_type != ?7 OR timestamp != ?8 OR is_from_me != ?9
+			OR (?3 != '' AND chat_name != ?3)
+			OR (?5 != '' AND sender != ?5)
+			OR (?6 != '' AND text != ?6)
+		)
+	`)
+	if err != nil {
+		return out, err
+	}
+	defer func() { _ = update.Close() }()
 
 	nowStr := now.UTC().Format(time.RFC3339)
-	inserted := 0
 	for _, m := range msgs {
-		if m.LogID <= 0 {
+		if !model.ValidLogID(m.LogID) {
 			continue
 		}
-		isMe := 0
-		if m.IsFromMe {
-			isMe = 1
-		}
-		res, err := stmt.ExecContext(ctx,
+		args := []any{
 			m.LogID, m.ChatID, m.ChatName, m.SenderID, m.Sender,
-			m.Text, m.MessageType, m.Timestamp, isMe, nowStr,
-		)
+			m.Text, m.MessageType, normalizeTimestamp(m.Timestamp), m.IsFromMe,
+		}
+		inserted, err := execCount(ctx, insert, append(args, nowStr)...)
 		if err != nil {
-			return 0, 0, fmt.Errorf("insert message %d: %w", m.LogID, err)
+			return out, fmt.Errorf("insert message %d: %w", m.LogID, err)
 		}
-		if n, err := res.RowsAffected(); err == nil && n > 0 {
-			inserted++
+		if inserted > 0 {
+			out.Inserted++
+			continue
 		}
+		updated, err := execCount(ctx, update, args...)
+		if err != nil {
+			return out, fmt.Errorf("update message %d: %w", m.LogID, err)
+		}
+		out.Updated += int(updated)
 	}
 
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO meta(key, value) VALUES('last_synced_at', ?)
-		ON CONFLICT(key) DO UPDATE SET value = excluded.value
-	`, nowStr); err != nil {
-		return 0, 0, err
+	if err := setMeta(ctx, tx, metaLastSynced, nowStr); err != nil {
+		return out, err
 	}
-
-	var maxID int64
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(log_id), 0) FROM messages`).Scan(&maxID); err != nil {
-		return 0, 0, err
+	if err := tx.QueryRowContext(ctx, maxLogIDQuery, model.PlaceholderLogID).Scan(&out.MaxLogID); err != nil {
+		return out, err
 	}
-
-	if err := tx.Commit(); err != nil {
-		return 0, 0, err
-	}
-	return inserted, maxID, nil
+	return out, tx.Commit()
 }
 
-// UpsertChats inserts or updates chat metadata.
-func (s *Store) UpsertChats(ctx context.Context, chats []model.Chat, now time.Time) (int, error) {
-	if len(chats) == 0 {
-		return 0, nil
-	}
+const (
+	metaLastSynced = "last_synced_at"
+	metaAgentSeen  = "agent_seen_at"
 
+	maxLogIDQuery = `SELECT COALESCE(MAX(log_id), 0) FROM messages WHERE log_id < ?`
+)
+
+func execCount(ctx context.Context, stmt *sql.Stmt, args ...any) (int64, error) {
+	res, err := stmt.ExecContext(ctx, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func setMeta(ctx context.Context, tx *sql.Tx, key, value string) error {
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO meta(key, value) VALUES(?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value
+	`, key, value)
+	return err
+}
+
+func (s *Store) meta(ctx context.Context, key string) (string, error) {
+	var value string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, key).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return value, err
+}
+
+// normalizeTimestamp renders t the one way range filters can compare as text:
+// UTC with second precision. Unparseable input is kept as is.
+func normalizeTimestamp(t string) string {
+	parsed, err := time.Parse(time.RFC3339, t)
+	if err != nil {
+		return t
+	}
+	return parsed.UTC().Format(time.RFC3339)
+}
+
+// UpsertChats inserts or updates chat metadata. The agent sends it on a timer,
+// so it also records that the agent is alive.
+func (s *Store) UpsertChats(ctx context.Context, chats []model.Chat, now time.Time) (int, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -248,7 +307,7 @@ func (s *Store) UpsertChats(ctx context.Context, chats []model.Chat, now time.Ti
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			type = excluded.type,
-			display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE chats.display_name END,
+			display_name = CASE WHEN excluded.display_name NOT IN ('', '`+model.UnknownChatName+`') OR chats.display_name = '' THEN excluded.display_name ELSE chats.display_name END,
 			member_count = excluded.member_count,
 			unread_count = excluded.unread_count,
 			last_message_at = CASE WHEN excluded.last_message_at != '' THEN excluded.last_message_at ELSE chats.last_message_at END,
@@ -273,6 +332,9 @@ func (s *Store) UpsertChats(ctx context.Context, chats []model.Chat, now time.Ti
 		count++
 	}
 
+	if err := setMeta(ctx, tx, metaAgentSeen, nowStr); err != nil {
+		return 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
@@ -282,14 +344,18 @@ func (s *Store) UpsertChats(ctx context.Context, chats []model.Chat, now time.Ti
 // Cursor returns the current high-water mark and archive counts.
 func (s *Store) Cursor(ctx context.Context) (model.CursorResponse, error) {
 	var out model.CursorResponse
-	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(log_id), 0), COUNT(*) FROM messages`).Scan(&out.MaxLogID, &out.MessageCount); err != nil {
+	if err := s.db.QueryRowContext(ctx, maxLogIDQuery, model.PlaceholderLogID).Scan(&out.MaxLogID); err != nil {
+		return out, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages`).Scan(&out.MessageCount); err != nil {
 		return out, err
 	}
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM chats`).Scan(&out.ChatCount); err != nil {
 		return out, err
 	}
-	_ = s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'last_synced_at'`).Scan(&out.LastSyncedAt)
-	return out, nil
+	var err error
+	out.LastSyncedAt, err = s.meta(ctx, metaLastSynced)
+	return out, err
 }
 
 // SyncStatus returns detailed sync health stats for MCP tools.
@@ -304,8 +370,14 @@ func (s *Store) SyncStatus(ctx context.Context) (model.SyncStatus, error) {
 		ChatCount:    cur.ChatCount,
 		LastSyncedAt: cur.LastSyncedAt,
 	}
-	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(MIN(timestamp), ''), COALESCE(MAX(timestamp), '') FROM messages`).Scan(&out.OldestAt, &out.NewestAt)
-	return out, nil
+	if out.AgentSeenAt, err = s.meta(ctx, metaAgentSeen); err != nil {
+		return model.SyncStatus{}, err
+	}
+	// Two subqueries, because SQLite only uses the index for a lone MIN or MAX.
+	err = s.db.QueryRowContext(ctx, `
+		SELECT COALESCE((SELECT MIN(timestamp) FROM messages), ''), COALESCE((SELECT MAX(timestamp) FROM messages), '')
+	`).Scan(&out.OldestAt, &out.NewestAt)
+	return out, err
 }
 
 // ListChats returns chats ordered by most recent message activity, optionally filtered by substring.
@@ -354,8 +426,8 @@ func (s *Store) ListChats(ctx context.Context, query string, limit int) ([]model
 type MessageFilter struct {
 	ChatID      int64
 	BeforeLogID int64
-	Since       string // RFC3339 lower bound on timestamp
-	Until       string // RFC3339 upper bound on timestamp
+	Since       time.Time // inclusive lower bound; zero means unbounded
+	Until       time.Time // inclusive upper bound; zero means unbounded
 	Limit       int
 }
 
@@ -375,14 +447,7 @@ func (s *Store) GetMessages(ctx context.Context, f MessageFilter) ([]model.Messa
 		conds = append(conds, "m.log_id < ?")
 		args = append(args, f.BeforeLogID)
 	}
-	if f.Since != "" {
-		conds = append(conds, "m.timestamp >= ?")
-		args = append(args, f.Since)
-	}
-	if f.Until != "" {
-		conds = append(conds, "m.timestamp <= ?")
-		args = append(args, f.Until)
-	}
+	conds, args = appendTimeRange(conds, args, f.Since, f.Until)
 
 	where := ""
 	if len(conds) > 0 {
@@ -412,8 +477,8 @@ func (s *Store) GetMessages(ctx context.Context, f MessageFilter) ([]model.Messa
 type SearchFilter struct {
 	Query  string
 	ChatID int64
-	Since  string
-	Until  string
+	Since  time.Time
+	Until  time.Time
 	Limit  int
 }
 
@@ -445,14 +510,7 @@ func (s *Store) SearchMessages(ctx context.Context, f SearchFilter) ([]model.Mes
 		conds = append(conds, "m.chat_id = ?")
 		args = append(args, f.ChatID)
 	}
-	if f.Since != "" {
-		conds = append(conds, "m.timestamp >= ?")
-		args = append(args, f.Since)
-	}
-	if f.Until != "" {
-		conds = append(conds, "m.timestamp <= ?")
-		args = append(args, f.Until)
-	}
+	conds, args = appendTimeRange(conds, args, f.Since, f.Until)
 	args = append(args, f.Limit)
 
 	if useFTS {
@@ -500,6 +558,23 @@ func (s *Store) scanMessages(ctx context.Context, q string, args ...any) ([]mode
 		msgs = append(msgs, m)
 	}
 	return msgs, rows.Err()
+}
+
+// appendTimeRange adds bounds in the format normalizeTimestamp stores.
+func appendTimeRange(conds []string, args []any, since, until time.Time) ([]string, []any) {
+	if !since.IsZero() {
+		// Stored timestamps have no fraction, so round a fractional bound up.
+		if t := since.Truncate(time.Second); !t.Equal(since) {
+			since = t.Add(time.Second)
+		}
+		conds = append(conds, "m.timestamp >= ?")
+		args = append(args, since.UTC().Format(time.RFC3339))
+	}
+	if !until.IsZero() {
+		conds = append(conds, "m.timestamp <= ?")
+		args = append(args, until.UTC().Format(time.RFC3339))
+	}
+	return conds, args
 }
 
 func escapeLike(s string) string {
@@ -563,17 +638,57 @@ type OAuthToken struct {
 	CreatedAt int64
 }
 
-// SaveOAuthClient stores a newly registered OAuth client.
-func (s *Store) SaveOAuthClient(ctx context.Context, c OAuthClient) error {
+// ErrClientLimit means every registered client is in use, so none could make
+// room for a new one.
+var ErrClientLimit = errors.New("oauth client limit reached")
+
+// SaveOAuthClient stores a newly registered OAuth client, keeping at most
+// maxClients. Registration is open to anyone, so at the limit it evicts clients
+// that never completed a login: those without an authorization in progress
+// first, then the oldest. Clients holding a live token or code are kept.
+func (s *Store) SaveOAuthClient(ctx context.Context, c OAuthClient, maxClients int) error {
 	raw, err := json.Marshal(c.RedirectURIs)
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_clients`).Scan(&count); err != nil {
+		return err
+	}
+	if excess := count - maxClients + 1; excess > 0 {
+		res, err := tx.ExecContext(ctx, `
+			DELETE FROM oauth_clients WHERE client_id IN (
+				SELECT client_id FROM oauth_clients c
+				WHERE NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.client_id = c.client_id AND t.expires_at > ?1)
+				  AND NOT EXISTS (SELECT 1 FROM oauth_auth_codes a WHERE a.client_id = c.client_id AND a.expires_at > ?1)
+				ORDER BY EXISTS (SELECT 1 FROM oauth_auth_requests r WHERE r.client_id = c.client_id AND r.expires_at > ?1),
+				         created_at, rowid
+				LIMIT ?2
+			)
+		`, c.CreatedAt, excess)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n < int64(excess) {
+			return ErrClientLimit
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO oauth_clients (client_id, client_name, redirect_uris, created_at)
 		VALUES (?, ?, ?, ?)
-	`, c.ClientID, c.ClientName, string(raw), c.CreatedAt)
-	return err
+	`, c.ClientID, c.ClientName, string(raw), c.CreatedAt); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // GetOAuthClient loads an OAuth client by ID.
@@ -594,13 +709,6 @@ func (s *Store) GetOAuthClient(ctx context.Context, clientID string) (*OAuthClie
 		return nil, err
 	}
 	return &c, nil
-}
-
-// CountOAuthClients returns the total number of registered OAuth clients.
-func (s *Store) CountOAuthClients(ctx context.Context) (int, error) {
-	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_clients`).Scan(&n)
-	return n, err
 }
 
 // SaveAuthRequest persists a pending authorization request keyed by state hash.

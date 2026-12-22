@@ -61,16 +61,16 @@ type Gateway struct {
 	publicHost    string
 	publicPort    string
 	isHTTPS       bool
-	allowedEmails  map[string]struct{}
-	allowedRedirs  map[string]struct{}
-	store          *store.Store
-	oidc           *oidcClient
-	now            func() time.Time
-	accessTTL      time.Duration
-	refreshTTL     time.Duration
-	codeTTL        time.Duration
-	reqTTL         time.Duration
-	maxClients     int
+	allowedEmails map[string]struct{}
+	allowedRedirs map[string]struct{}
+	store         *store.Store
+	oidc          *oidcClient
+	now           func() time.Time
+	accessTTL     time.Duration
+	refreshTTL    time.Duration
+	codeTTL       time.Duration
+	reqTTL        time.Duration
+	maxClients    int
 }
 
 // New validates opts and returns an OAuth Gateway.
@@ -257,12 +257,35 @@ func (g *Gateway) protectMCP(next http.Handler, staticToken string) http.Handler
 			return
 		}
 		tok, err := g.store.GetOAuthToken(r.Context(), token, "access", g.now().Unix())
-		if err != nil || tok == nil {
+		if err != nil || tok == nil || !g.authorized(tok) {
 			g.challenge(w, r.URL.Path)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// authorized checks a live token against the current configuration, so removing
+// an email from the allowlist also ends the sessions it already has.
+func (g *Gateway) authorized(tok *store.OAuthToken) bool {
+	return g.emailAllowed(tok.Email) &&
+		slices.Contains(strings.Fields(tok.Scope), scopeMCPRead) &&
+		g.validResource(tok.Resource)
+}
+
+func (g *Gateway) emailAllowed(email string) bool {
+	_, ok := g.allowedEmails[strings.ToLower(email)]
+	return ok
+}
+
+// validResource reports whether an RFC 8707 resource indicator names this
+// server. Clients may leave it out.
+func (g *Gateway) validResource(resource string) bool {
+	switch strings.TrimRight(resource, "/") {
+	case "", g.publicURL, g.publicURL + "/mcp":
+		return true
+	}
+	return false
 }
 
 func (g *Gateway) challenge(w http.ResponseWriter, path string) {
@@ -330,24 +353,22 @@ func (g *Gateway) handleRegister(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	count, err := g.store.CountOAuthClients(r.Context())
-	if err != nil || count >= g.maxClients {
-		writeOAuthErr(w, http.StatusTooManyRequests, "server_error", "client limit reached")
-		return
-	}
-
 	clientID, err := randToken(24)
 	if err != nil {
 		writeOAuthErr(w, http.StatusInternalServerError, "server_error", "random failure")
 		return
 	}
-	nowUnix := g.now().Unix()
-	if err := g.store.SaveOAuthClient(r.Context(), store.OAuthClient{
+	err = g.store.SaveOAuthClient(r.Context(), store.OAuthClient{
 		ClientID:     clientID,
 		ClientName:   strings.TrimSpace(req.ClientName),
 		RedirectURIs: req.RedirectURIs,
-		CreatedAt:    nowUnix,
-	}); err != nil {
+		CreatedAt:    g.now().Unix(),
+	}, g.maxClients)
+	if errors.Is(err, store.ErrClientLimit) {
+		writeOAuthErr(w, http.StatusTooManyRequests, "server_error", "client limit reached")
+		return
+	}
+	if err != nil {
 		writeOAuthErr(w, http.StatusInternalServerError, "server_error", "failed to save client")
 		return
 	}
@@ -376,6 +397,14 @@ func (g *Gateway) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	if err != nil || client == nil || !slices.Contains(client.RedirectURIs, redirectURI) {
 		http.Error(w, "unknown client or redirect_uri", http.StatusBadRequest)
 		return
+	}
+	if !g.validResource(q.Get("resource")) {
+		http.Error(w, "resource does not name this server", http.StatusBadRequest)
+		return
+	}
+	// Anyone can start an authorization, so drop abandoned ones here as well.
+	if err := g.store.PruneExpiredOAuth(r.Context(), g.now().Unix()); err != nil {
+		log.Printf("oauth prune: %v", err)
 	}
 
 	state, err := randToken(32)
@@ -462,7 +491,7 @@ func (g *Gateway) handleCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "identity verification failed", http.StatusUnauthorized)
 		return
 	}
-	if _, ok := g.allowedEmails[ident.Email]; !ok {
+	if !g.emailAllowed(ident.Email) {
 		http.Error(w, "account not authorized", http.StatusForbidden)
 		return
 	}
@@ -555,6 +584,10 @@ func (g *Gateway) handleToken(w http.ResponseWriter, r *http.Request) {
 			writeOAuthErr(w, http.StatusBadRequest, "invalid_grant", "client mismatch")
 			return
 		}
+		if !g.emailAllowed(rt.Email) {
+			writeOAuthErr(w, http.StatusBadRequest, "invalid_grant", "account no longer authorized")
+			return
+		}
 		g.issueTokens(w, r, rt.ClientID, rt.Scope, rt.Email, rt.Subject, rt.Resource, now)
 
 	default:
@@ -618,26 +651,13 @@ func verifyPKCE(verifier, challenge string) bool {
 	return subtle.ConstantTimeCompare([]byte(got), []byte(challenge)) == 1
 }
 
+// normalizeScope always grants mcp:read, the only access this server has, and
+// adds offline_access on request.
 func normalizeScope(raw string) string {
-	fields := strings.Fields(raw)
-	hasRead := false
-	hasOffline := false
-	for _, f := range fields {
-		switch f {
-		case scopeMCPRead:
-			hasRead = true
-		case scopeOffline:
-			hasOffline = true
-		}
+	if slices.Contains(strings.Fields(raw), scopeOffline) {
+		return scopeMCPRead + " " + scopeOffline
 	}
-	out := []string{}
-	if hasRead || len(fields) == 0 {
-		out = append(out, scopeMCPRead)
-	}
-	if hasOffline {
-		out = append(out, scopeOffline)
-	}
-	return strings.Join(out, " ")
+	return scopeMCPRead
 }
 
 func randToken(numBytes int) (string, error) {

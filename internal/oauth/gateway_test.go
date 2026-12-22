@@ -230,6 +230,109 @@ func TestFullOAuthPKCEFlowWithMockOIDC(t *testing.T) {
 	}
 }
 
+func newTestGateway(t *testing.T, publicURL string) (*Gateway, *store.Store, http.Handler) {
+	t.Helper()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	gw, err := New(Options{
+		PublicURL: publicURL, GoogleClientID: "id", GoogleClientSecret: "secret",
+		AllowedEmails: []string{"Owner@example.com"}, Store: st,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return gw, st, gw.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}), "")
+}
+
+func TestTokensAreCheckedAgainstCurrentConfiguration(t *testing.T) {
+	const public = "https://mcp.example.com/kakaomcp"
+	_, st, h := newTestGateway(t, public)
+	expires := time.Now().Add(time.Hour).Unix()
+	for name, tc := range map[string]struct {
+		token store.OAuthToken
+		want  int
+	}{
+		"valid":              {store.OAuthToken{Email: "owner@example.com", Scope: "mcp:read offline_access", Resource: public + "/mcp"}, http.StatusOK},
+		"no resource":        {store.OAuthToken{Email: "owner@example.com", Scope: "mcp:read"}, http.StatusOK},
+		"base resource":      {store.OAuthToken{Email: "owner@example.com", Scope: "mcp:read", Resource: public + "/"}, http.StatusOK},
+		"email removed":      {store.OAuthToken{Email: "former@example.com", Scope: "mcp:read"}, http.StatusUnauthorized},
+		"no read scope":      {store.OAuthToken{Email: "owner@example.com", Scope: "offline_access"}, http.StatusUnauthorized},
+		"another resource":   {store.OAuthToken{Email: "owner@example.com", Scope: "mcp:read", Resource: "https://other.example.com"}, http.StatusUnauthorized},
+		"refresh token used": {store.OAuthToken{Kind: "refresh", Email: "owner@example.com", Scope: "mcp:read"}, http.StatusUnauthorized},
+	} {
+		if tc.token.Kind == "" {
+			tc.token.Kind = "access"
+		}
+		tc.token.ExpiresAt = expires
+		if err := st.SaveOAuthToken(t.Context(), name, tc.token); err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, public+"/mcp", nil)
+		req.Header.Set("Authorization", "Bearer "+name)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Errorf("%s: got %d, want %d", name, rec.Code, tc.want)
+		}
+	}
+}
+
+func TestRefreshIsRefusedForRemovedEmail(t *testing.T) {
+	_, st, h := newTestGateway(t, "https://mcp.example.com")
+	if err := st.SaveOAuthToken(t.Context(), "rt", store.OAuthToken{
+		Kind: "refresh", ClientID: "c", Email: "former@example.com", Scope: "mcp:read offline_access",
+		ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {"rt"}, "client_id": {"c"}}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "https://mcp.example.com/oauth/token", strings.NewReader(form.Encode())))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid_grant") {
+		t.Fatalf("got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRegistrationFloodDoesNotLockOutNewClients(t *testing.T) {
+	gw, st, h := newTestGateway(t, "https://mcp.example.com")
+	register := func() (int, string) {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "https://mcp.example.com/oauth/register",
+			strings.NewReader(`{"redirect_uris":["https://claude.ai/api/mcp/auth_callback"]}`)))
+		var body struct {
+			ClientID string `json:"client_id"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &body)
+		return rec.Code, body.ClientID
+	}
+	_, owner := register()
+	if err := st.SaveOAuthToken(t.Context(), "rt", store.OAuthToken{Kind: "refresh", ClientID: owner, ExpiresAt: time.Now().Add(time.Hour).Unix()}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range gw.maxClients + 20 {
+		if code, _ := register(); code != http.StatusCreated {
+			t.Fatalf("registration %d got %d", i, code)
+		}
+	}
+	if c, err := st.GetOAuthClient(t.Context(), owner); err != nil || c == nil {
+		t.Fatalf("the client in use was evicted (err=%v)", err)
+	}
+}
+
+func TestNormalizeScopeAlwaysGrantsRead(t *testing.T) {
+	for in, want := range map[string]string{
+		"": "mcp:read", "mcp:read": "mcp:read", "unknown": "mcp:read",
+		"offline_access": "mcp:read offline_access", "offline_access mcp:read": "mcp:read offline_access",
+	} {
+		if got := normalizeScope(in); got != want {
+			t.Errorf("normalizeScope(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func signTestJWT(t *testing.T, priv *rsa.PrivateKey, claims map[string]any) string {
 	t.Helper()
 	hdrJSON, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": "k1"})

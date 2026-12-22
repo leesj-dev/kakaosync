@@ -20,10 +20,12 @@ func main() {
 		kakaocliBin   = flag.String("kakaocli", envOr("KAKAOCLI_BIN", "kakaocli"), "Path to kakaocli binary")
 		pollInterval  = flag.Duration("poll-interval", 2*time.Second, "Poll interval passed to kakaocli sync")
 		chatsInterval = flag.Duration("chats-interval", 5*time.Minute, "Interval for syncing chat metadata")
-		batchSize     = flag.Int("batch-size", 50, "Maximum messages per POST batch")
+		batchSize     = flag.Int("batch-size", 200, "Maximum messages per POST batch")
 		flushInterval = flag.Duration("flush-interval", 500*time.Millisecond, "Maximum wait before flushing buffered messages")
-		chatLimit     = flag.Int("chat-limit", 200, "Maximum chats to fetch from kakaocli chats")
-		backfill      = flag.Bool("backfill", false, "When server max_log_id is 0, backfill from log_id 1")
+		chatLimit     = flag.Int("chat-limit", 5000, "Maximum chats to fetch from kakaocli chats")
+		overlap       = flag.Duration("overlap", 7*24*time.Hour, "How far before the server's last message to resend on start, to catch late or changed messages")
+		backfill      = flag.Bool("backfill", false, "Send the whole local history when the server is empty")
+		resync        = flag.Bool("resync", false, "Send the whole local history once, repairing missing or outdated messages, then exit")
 	)
 	flag.Parse()
 
@@ -43,8 +45,15 @@ func main() {
 		BatchSize:     *batchSize,
 		FlushInterval: *flushInterval,
 		ChatLimit:     *chatLimit,
+		Overlap:       *overlap,
 		Backfill:      *backfill,
 	})
+	if *resync {
+		if err := r.Resync(ctx); err != nil {
+			log.Fatalf("resync failed: %v", err)
+		}
+		return
+	}
 	if err := r.Run(ctx); err != nil {
 		log.Fatalf("kakaosync exited: %v", err)
 	}

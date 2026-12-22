@@ -3,13 +3,13 @@ package agent
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"net/http"
 	"os/exec"
 	"strconv"
@@ -30,7 +30,8 @@ type Config struct {
 	BatchSize     int           // Max messages per POST
 	FlushInterval time.Duration // Max wait before flushing buffered messages
 	ChatLimit     int           // Limit passed to `kakaocli chats --limit`
-	Backfill      bool          // If server max_log_id == 0, start from log_id 1
+	Overlap       time.Duration // How far before the server's cursor to start; see startLogID
+	Backfill      bool          // If the server is empty, send the whole local history
 	Logger        *log.Logger
 	HTTPClient    *http.Client
 }
@@ -55,13 +56,16 @@ func New(cfg Config) *Runner {
 		cfg.ChatsInterval = 5 * time.Minute
 	}
 	if cfg.BatchSize <= 0 {
-		cfg.BatchSize = 50
+		cfg.BatchSize = 200
 	}
 	if cfg.FlushInterval <= 0 {
 		cfg.FlushInterval = 500 * time.Millisecond
 	}
 	if cfg.ChatLimit <= 0 {
-		cfg.ChatLimit = 200
+		cfg.ChatLimit = 5000
+	}
+	if cfg.Overlap <= 0 {
+		cfg.Overlap = 7 * 24 * time.Hour
 	}
 	cfg.ServerURL = strings.TrimRight(cfg.ServerURL, "/")
 
@@ -112,168 +116,250 @@ func (r *Runner) syncChatsOnce(ctx context.Context) error {
 	cmd := exec.CommandContext(ctx, r.cfg.KakaoCLIBin, "chats", "--json", "--limit", strconv.Itoa(r.cfg.ChatLimit))
 	out, err := cmd.Output()
 	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return fmt.Errorf("kakaocli chats: %w: %s", err, bytes.TrimSpace(exit.Stderr))
+		}
 		return fmt.Errorf("kakaocli chats: %w", err)
 	}
 	var chats []model.Chat
 	if err := json.Unmarshal(out, &chats); err != nil {
 		return fmt.Errorf("decode chats: %w", err)
 	}
-	if len(chats) == 0 {
-		return nil
-	}
-	if err := r.postJSON(ctx, "/ingest/chats", chats); err != nil {
+	if err := r.postJSON(ctx, "/ingest/chats", chats, nil); err != nil {
 		return err
 	}
 	r.log.Printf("synced %d chats", len(chats))
 	return nil
 }
 
-func (r *Runner) runMessageLoop(ctx context.Context) error {
-	backoff := 2 * time.Second
-	for {
-		if ctx.Err() != nil {
-			return nil
-		}
-		cursor, err := r.fetchCursor(ctx)
-		if err != nil {
-			r.log.Printf("fetch cursor failed (%v); retrying in %s", err, backoff)
-			if !sleepCtx(ctx, backoff) {
-				return nil
-			}
-			backoff = min(backoff*2, 60*time.Second)
-			continue
-		}
-		backoff = 2 * time.Second
+const (
+	minBackoff = 2 * time.Second
+	maxBackoff = 60 * time.Second
+	// A stream that lasted this long was healthy, so its exit starts a new backoff.
+	healthyRun = time.Minute
+)
 
-		startLogID := cursor.MaxLogID
-		if startLogID == 0 && r.cfg.Backfill {
-			startLogID = 1
+func (r *Runner) runMessageLoop(ctx context.Context) error {
+	backoff := minBackoff
+	for ctx.Err() == nil {
+		started := time.Now()
+		err := r.followOnce(ctx)
+		if ctx.Err() != nil {
+			break
 		}
-		r.log.Printf("starting kakaocli sync from log_id=%d (backfill=%v)", startLogID, r.cfg.Backfill)
-		if err := r.tailOnce(ctx, startLogID); err != nil && ctx.Err() == nil {
-			r.log.Printf("sync stream exited (%v); restarting in %s", err, backoff)
-			if !sleepCtx(ctx, backoff) {
-				return nil
-			}
+		if time.Since(started) >= healthyRun {
+			backoff = minBackoff
 		}
+		// kakaocli never ends on its own, so even a clean exit is abnormal and must wait.
+		if err == nil {
+			err = errors.New("kakaocli sync exited")
+		}
+		r.log.Printf("sync stopped (%v); restarting in %s", err, backoff)
+		sleepCtx(ctx, backoff)
+		backoff = min(backoff*2, maxBackoff)
 	}
+	return nil
 }
 
-func (r *Runner) tailOnce(ctx context.Context, startLogID int64) error {
-	args := []string{"sync", "--follow", "--interval", strconv.FormatFloat(r.cfg.PollInterval.Seconds(), 'f', -1, 64)}
-	if startLogID > 0 {
-		args = append(args, "--since-log-id", strconv.FormatInt(startLogID, 10))
+func (r *Runner) followOnce(ctx context.Context) error {
+	cursor, err := r.fetchCursor(ctx)
+	if err != nil {
+		return fmt.Errorf("fetch cursor: %w", err)
 	}
+	args := []string{"sync", "--follow", "--interval", strconv.FormatFloat(r.cfg.PollInterval.Seconds(), 'f', -1, 64)}
+	start, ok := r.startLogID(cursor.MaxLogID)
+	if ok {
+		args = append(args, "--since-log-id", strconv.FormatInt(start, 10))
+	}
+	r.log.Printf("starting kakaocli sync (server cursor %d, args %q)", cursor.MaxLogID, args)
+	_, err = r.stream(ctx, args)
+	return err
+}
 
-	cmd := exec.CommandContext(ctx, r.cfg.KakaoCLIBin, args...)
-	stdout, err := cmd.StdoutPipe()
+// startLogID returns where to resume. It reaches back before the server's
+// cursor because log_id order is not arrival order: after a reconnect KakaoTalk
+// can store a chat's newest message before the older ones, and messages can
+// change while the agent is down. The server ignores what it already has.
+func (r *Runner) startLogID(cursor int64) (int64, bool) {
+	if cursor > 0 {
+		return max(1, cursor-model.LogIDSpan(r.cfg.Overlap)), true
+	}
+	return 1, r.cfg.Backfill
+}
+
+// Resync sends the whole local history once and returns. Use it to repair an
+// existing archive: it adds missing messages and refreshes changed ones.
+func (r *Runner) Resync(ctx context.Context) error {
+	r.log.Printf("resync: sending the whole local history")
+	pushed, err := r.stream(ctx, []string{"sync", "--since-log-id", "1"})
 	if err != nil {
 		return err
 	}
-	cmd.Stderr = io.Discard
+	if pushed.Received == 0 {
+		return errors.New("kakaocli printed no messages; resync needs kakaocli 0.6.0 or later")
+	}
+	if err := r.syncChatsOnce(ctx); err != nil {
+		return err
+	}
+	r.log.Printf("resync: done, server added %d and updated %d of %d messages", pushed.Inserted, pushed.Updated, pushed.Received)
+	return ctx.Err()
+}
+
+// stream runs kakaocli and pushes the messages it prints until it exits.
+func (r *Runner) stream(ctx context.Context, args []string) (total model.IngestMessagesResponse, err error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, r.cfg.KakaoCLIBin, args...)
+	cmd.WaitDelay = 2 * time.Second
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return total, err
+	}
+	stderr := &lineLogger{log: r.log, prefix: "kakaocli: "}
+	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start kakaocli sync: %w", err)
+		return total, fmt.Errorf("start kakaocli sync: %w", err)
 	}
 
 	msgCh := make(chan model.Message, r.cfg.BatchSize*2)
-	scanErrCh := make(chan error, 1)
+	scanErr := make(chan error, 1)
 	go func() {
-		defer close(msgCh)
-		sc := bufio.NewScanner(stdout)
-		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-		for sc.Scan() {
-			line := bytes.TrimSpace(sc.Bytes())
-			if len(line) == 0 || line[0] != '{' {
-				continue
-			}
-			var m model.Message
-			if err := json.Unmarshal(line, &m); err != nil {
-				r.log.Printf("skip invalid NDJSON line: %v", err)
-				continue
-			}
-			if m.LogID <= 0 || m.LogID == math.MaxInt64 {
-				continue
-			}
-			select {
-			case msgCh <- m:
-			case <-ctx.Done():
-				return
-			}
-		}
-		scanErrCh <- sc.Err()
+		scanErr <- r.scanMessages(ctx, stdout, msgCh)
+		close(msgCh)
 	}()
 
-	flushTimer := time.NewTimer(r.cfg.FlushInterval)
-	defer flushTimer.Stop()
-	var buf []model.Message
+	pushErr := r.pushBatches(ctx, msgCh, &total)
+	readErr := error(nil)
+	if pushErr == nil {
+		readErr = <-scanErr
+	}
+	if pushErr != nil || readErr != nil {
+		// Nobody reads kakaocli's output any more; stop it or Wait blocks forever.
+		cancel()
+	}
+	waitErr := cmd.Wait()
+	stderr.flush()
+	return total, cmp.Or(pushErr, readErr, waitErr)
+}
 
+func (r *Runner) scanMessages(ctx context.Context, stdout io.Reader, out chan<- model.Message) error {
+	sc := bufio.NewScanner(stdout)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var m model.Message
+		if err := json.Unmarshal(line, &m); err != nil {
+			r.log.Printf("skip invalid NDJSON line: %v", err)
+			continue
+		}
+		if !model.ValidLogID(m.LogID) {
+			continue
+		}
+		select {
+		case out <- m:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return sc.Err()
+}
+
+// pushBatches sends messages in batches until in is closed.
+func (r *Runner) pushBatches(ctx context.Context, in <-chan model.Message, total *model.IngestMessagesResponse) error {
+	var buf []model.Message
 	flush := func() error {
 		if len(buf) == 0 {
 			return nil
 		}
-		batch := make([]model.Message, len(buf))
-		copy(batch, buf)
-		if err := r.pushMessagesWithRetry(ctx, batch); err != nil {
+		res, err := r.pushMessagesWithRetry(ctx, buf)
+		if err != nil {
 			return err
 		}
-		r.log.Printf("pushed %d messages (up to log_id=%d)", len(batch), batch[len(batch)-1].LogID)
+		total.Received += res.Received
+		total.Inserted += res.Inserted
+		total.Updated += res.Updated
+		// The overlap resends mostly known messages; those are not worth a log line.
+		if res.Inserted+res.Updated > 0 {
+			r.log.Printf("pushed %d messages (%d new, %d updated)", len(buf), res.Inserted, res.Updated)
+		}
 		buf = buf[:0]
 		return nil
 	}
 
-	loop := true
-	for loop {
+	ticker := time.NewTicker(r.cfg.FlushInterval)
+	defer ticker.Stop()
+	for {
 		select {
 		case <-ctx.Done():
-			_ = flush()
-			_ = cmd.Wait()
-			return nil
-		case m, ok := <-msgCh:
+			return ctx.Err()
+		case m, ok := <-in:
 			if !ok {
-				loop = false
-				break
+				return flush()
 			}
 			buf = append(buf, m)
-			if len(buf) >= r.cfg.BatchSize {
-				if err := flush(); err != nil {
-					_ = cmd.Wait()
-					return err
-				}
-				resetTimer(flushTimer, r.cfg.FlushInterval)
+			if len(buf) < r.cfg.BatchSize {
+				continue
 			}
-		case <-flushTimer.C:
-			if err := flush(); err != nil {
-				_ = cmd.Wait()
-				return err
-			}
-			resetTimer(flushTimer, r.cfg.FlushInterval)
+		case <-ticker.C:
+		}
+		if err := flush(); err != nil {
+			return err
 		}
 	}
-
-	if err := flush(); err != nil {
-		_ = cmd.Wait()
-		return err
-	}
-	waitErr := cmd.Wait()
-	if scanErr := <-scanErrCh; scanErr != nil {
-		return scanErr
-	}
-	return waitErr
 }
 
-func (r *Runner) pushMessagesWithRetry(ctx context.Context, batch []model.Message) error {
+// lineLogger is an io.Writer that logs each complete line.
+type lineLogger struct {
+	log    *log.Logger
+	prefix string
+	buf    []byte
+}
+
+func (l *lineLogger) Write(p []byte) (int, error) {
+	l.buf = append(l.buf, p...)
+	for {
+		i := bytes.IndexByte(l.buf, '\n')
+		if i < 0 {
+			break
+		}
+		l.logLine(l.buf[:i])
+		l.buf = l.buf[i+1:]
+	}
+	if len(l.buf) > 8<<10 {
+		l.flush()
+	}
+	return len(p), nil
+}
+
+func (l *lineLogger) flush() {
+	l.logLine(l.buf)
+	l.buf = nil
+}
+
+func (l *lineLogger) logLine(line []byte) {
+	if line = bytes.TrimSpace(line); len(line) > 0 {
+		l.log.Printf("%s%s", l.prefix, line)
+	}
+}
+
+func (r *Runner) pushMessagesWithRetry(ctx context.Context, batch []model.Message) (res model.IngestMessagesResponse, err error) {
 	backoff := time.Second
 	for {
-		err := r.postJSON(ctx, "/ingest/messages", batch)
+		err := r.postJSON(ctx, "/ingest/messages", batch, &res)
 		if err == nil {
-			return nil
+			return res, nil
 		}
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return res, ctx.Err()
 		}
 		r.log.Printf("push %d messages failed (%v); retrying in %s", len(batch), err, backoff)
 		if !sleepCtx(ctx, backoff) {
-			return ctx.Err()
+			return res, ctx.Err()
 		}
 		backoff = min(backoff*2, 30*time.Second)
 	}
@@ -302,7 +388,7 @@ func (r *Runner) fetchCursor(ctx context.Context) (model.CursorResponse, error) 
 	return cur, nil
 }
 
-func (r *Runner) postJSON(ctx context.Context, path string, payload any) error {
+func (r *Runner) postJSON(ctx context.Context, path string, payload, out any) error {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -322,19 +408,12 @@ func (r *Runner) postJSON(ctx context.Context, path string, payload any) error {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return errors.New(fmt.Sprintf("POST %s HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body))))
+		return fmt.Errorf("POST %s HTTP %d: %s", path, resp.StatusCode, bytes.TrimSpace(body))
 	}
-	return nil
-}
-
-func resetTimer(t *time.Timer, d time.Duration) {
-	if !t.Stop() {
-		select {
-		case <-t.C:
-		default:
-		}
+	if out == nil {
+		return nil
 	}
-	t.Reset(d)
+	return json.NewDecoder(resp.Body).Decode(out)
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {

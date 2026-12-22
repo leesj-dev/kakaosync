@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"strings"
 	"time"
 
 	"kakaosync/internal/model"
@@ -99,15 +98,16 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		msgs = envelope.Messages
 	}
 
-	inserted, maxID, err := s.store.UpsertMessages(r.Context(), msgs, s.now())
+	res, err := s.store.UpsertMessages(r.Context(), msgs, s.now())
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, model.IngestMessagesResponse{
 		Received: len(msgs),
-		Inserted: inserted,
-		MaxLogID: maxID,
+		Inserted: res.Inserted,
+		Updated:  res.Updated,
+		MaxLogID: res.MaxLogID,
 	})
 }
 
@@ -153,13 +153,4 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
-}
-
-// ParseBearer extracts the token from an "Authorization: Bearer ..." header.
-func ParseBearer(header string) string {
-	const prefix = "Bearer "
-	if len(header) <= len(prefix) || !strings.EqualFold(header[:len(prefix)], prefix) {
-		return ""
-	}
-	return strings.TrimSpace(header[len(prefix):])
 }

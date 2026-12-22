@@ -29,7 +29,7 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 	_, _ = st.UpsertChats(ctx, []model.Chat{
 		{ID: chatID, Type: "MultiChat", DisplayName: "프로젝트방", MemberCount: 4, LastMessageAt: now.Format(time.RFC3339)},
 	}, now)
-	_, _, _ = st.UpsertMessages(ctx, []model.Message{
+	_, _ = st.UpsertMessages(ctx, []model.Message{
 		{LogID: logID1, ChatID: chatID, SenderID: 1, Sender: "영희", Text: "내일 오전 미팅 자료 공유합니다", MessageType: 1, Timestamp: now.Add(-10 * time.Minute).Format(time.RFC3339)},
 		{LogID: logID2, ChatID: chatID, SenderID: 2, Sender: "Me", Text: "확인했어요!", MessageType: 1, Timestamp: now.Add(-5 * time.Minute).Format(time.RFC3339), IsFromMe: true},
 	}, now)
@@ -92,5 +92,41 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 	stc := statusRes.Content[0].(*mcp.TextContent)
 	if !strings.Contains(stc.Text, `"max_log_id":"4000399172747614299"`) {
 		t.Fatalf("expected exact string max_log_id, got: %s", stc.Text)
+	}
+}
+
+func TestParseTimeRange(t *testing.T) {
+	kst := time.FixedZone("KST", 9*3600)
+	now := time.Date(2026, 12, 22, 15, 0, 0, 0, kst)
+	for _, tc := range []struct{ since, until, wantSince, wantUntil string }{
+		{"2026-12-22T09:00:00+09:00", "", "2026-12-22T00:00:00Z", ""},
+		{"2026-12-22T00:00:00Z", "2026-12-22T01:00:00.5Z", "2026-12-22T00:00:00Z", "2026-12-22T01:00:00Z"},
+		{"2026-12-21", "2026-12-21", "2026-12-20T15:00:00Z", "2026-12-21T14:59:59Z"},
+		{"2026-12-22T09:00", "2026-12-22 10:00:00", "2026-12-22T00:00:00Z", "2026-12-22T01:00:00Z"},
+		{" 7D ", "1h", "2026-12-15T06:00:00Z", "2026-12-22T05:00:00Z"},
+		{"2w", "", "2026-12-08T06:00:00Z", ""},
+	} {
+		since, until, err := parseTimeRange(tc.since, tc.until, now)
+		if err != nil {
+			t.Errorf("%q..%q: %v", tc.since, tc.until, err)
+			continue
+		}
+		for _, c := range []struct {
+			got  time.Time
+			want string
+		}{{since, tc.wantSince}, {until, tc.wantUntil}} {
+			got := ""
+			if !c.got.IsZero() {
+				got = c.got.UTC().Format(time.RFC3339)
+			}
+			if got != c.want {
+				t.Errorf("%q..%q: got %q, want %q", tc.since, tc.until, got, c.want)
+			}
+		}
+	}
+	for _, bad := range []string{"yesterday", "2026-13-01", "0d", "-3h", "99999999999d", "d"} {
+		if _, _, err := parseTimeRange(bad, "", now); err == nil {
+			t.Errorf("%q must be rejected", bad)
+		}
 	}
 }

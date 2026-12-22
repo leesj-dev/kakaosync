@@ -2,6 +2,10 @@ package store
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,21 +34,21 @@ func TestUpsertMessagesIdempotentAndSearch(t *testing.T) {
 		{LogID: 12, ChatID: 200, SenderID: 3, Sender: "민수", Text: "프로젝트 배포 완료했습니다!", MessageType: 1, Timestamp: "2026-12-21T02:00:00Z"},
 	}
 
-	inserted, maxID, err := st.UpsertMessages(ctx, batch, now)
+	res, err := st.UpsertMessages(ctx, batch, now)
 	if err != nil {
 		t.Fatalf("upsert messages: %v", err)
 	}
-	if inserted != 3 || maxID != 12 {
-		t.Fatalf("got inserted=%d maxID=%d, want 3, 12", inserted, maxID)
+	if want := (UpsertResult{Inserted: 3, MaxLogID: 12}); res != want {
+		t.Fatalf("got %+v, want %+v", res, want)
 	}
 
 	// Re-inserting same batch must be idempotent.
-	inserted2, maxID2, err := st.UpsertMessages(ctx, batch, now)
+	res, err = st.UpsertMessages(ctx, batch, now)
 	if err != nil {
 		t.Fatalf("re-upsert messages: %v", err)
 	}
-	if inserted2 != 0 || maxID2 != 12 {
-		t.Fatalf("got inserted=%d maxID=%d, want 0, 12", inserted2, maxID2)
+	if want := (UpsertResult{MaxLogID: 12}); res != want {
+		t.Fatalf("got %+v, want %+v", res, want)
 	}
 
 	// 2-rune Korean query falls back to LIKE.
@@ -122,4 +126,183 @@ func TestOAuthStoreLifecycle(t *testing.T) {
 	if err != nil || rt2 != nil {
 		t.Fatalf("expected nil on refresh replay, got=%+v err=%v", rt2, err)
 	}
+}
+
+func openTestStore(t *testing.T, path string) *Store {
+	t.Helper()
+	st, err := Open(path)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func upsert(t *testing.T, st *Store, m model.Message) UpsertResult {
+	t.Helper()
+	res, err := st.UpsertMessages(t.Context(), []model.Message{m}, time.Unix(0, 0))
+	if err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	return res
+}
+
+func TestUpsertMessagesAppliesChanges(t *testing.T) {
+	ctx := t.Context()
+	st := openTestStore(t, ":memory:")
+	m := model.Message{LogID: 10, ChatID: 1, SenderID: 5, Text: "처음 보낸 문장", MessageType: 1, Timestamp: "2026-12-21T01:00:00Z"}
+	upsert(t, st, m)
+
+	m.Sender, m.Text = "오픈닉", "고친 문장입니다"
+	if res := upsert(t, st, m); res.Inserted != 0 || res.Updated != 1 {
+		t.Fatalf("changed message: got %+v", res)
+	}
+	if res := upsert(t, st, m); res.Updated != 0 {
+		t.Fatalf("unchanged message must not count as updated: %+v", res)
+	}
+	for query, want := range map[string]int{"고친 문장": 1, "처음 보낸": 0} {
+		if got, err := st.SearchMessages(ctx, SearchFilter{Query: query}); err != nil || len(got) != want {
+			t.Fatalf("search %q: got %+v err=%v, want %d", query, got, err, want)
+		}
+	}
+
+	// A deletion only changes the type, and a read that lost the name or text must not erase them.
+	upsert(t, st, model.Message{LogID: 10, ChatID: 1, SenderID: 5, MessageType: 16385, Timestamp: m.Timestamp})
+	got, err := st.GetMessages(ctx, MessageFilter{})
+	if err != nil || len(got) != 1 || got[0].Sender != "오픈닉" || got[0].Text != "고친 문장입니다" || !got[0].IsDeleted() {
+		t.Fatalf("after deletion: got %+v err=%v", got, err)
+	}
+	if got, _ := st.SearchMessages(ctx, SearchFilter{Query: "고친 문장"}); len(got) != 1 {
+		t.Fatalf("search index lost an unchanged text")
+	}
+}
+
+func TestPlaceholderLogIDNeverReachesTheCursor(t *testing.T) {
+	st := openTestStore(t, ":memory:")
+	upsert(t, st, model.Message{LogID: 10, ChatID: 1, Timestamp: "2026-12-21T01:00:00Z"})
+	if res := upsert(t, st, model.Message{LogID: model.PlaceholderLogID, ChatID: 1, Timestamp: "2026-12-21T01:00:00Z"}); res.Inserted != 0 || res.MaxLogID != 10 {
+		t.Fatalf("got %+v", res)
+	}
+	// Archives written before the check existed may already contain one.
+	if _, err := st.db.Exec(`INSERT INTO messages(log_id, chat_id, timestamp, ingested_at) VALUES(?, 1, '', '')`, int64(model.PlaceholderLogID)); err != nil {
+		t.Fatal(err)
+	}
+	if cur, err := st.Cursor(t.Context()); err != nil || cur.MaxLogID != 10 {
+		t.Fatalf("cursor: got %+v err=%v", cur, err)
+	}
+}
+
+func TestTimeRangeComparesInstants(t *testing.T) {
+	st := openTestStore(t, ":memory:")
+	upsert(t, st, model.Message{LogID: 1, ChatID: 1, Text: "정오 메시지", Timestamp: "2026-12-22T12:00:00+09:00"})
+	kst := time.FixedZone("KST", 9*3600)
+	noon := time.Date(2026, 12, 22, 12, 0, 0, 0, kst)
+	for name, tc := range map[string]struct {
+		since, until time.Time
+		want         int
+	}{
+		"since same instant":  {since: noon, want: 1},
+		"since just after":    {since: noon.Add(time.Millisecond), want: 0},
+		"until same instant":  {until: noon.Add(time.Millisecond), want: 1},
+		"until just before":   {until: noon.Add(-time.Second), want: 0},
+		"since other offset":  {since: noon.UTC(), until: noon.UTC(), want: 1},
+		"since in the future": {since: noon.Add(time.Hour), want: 0},
+	} {
+		got, err := st.GetMessages(t.Context(), MessageFilter{Since: tc.since, Until: tc.until})
+		if err != nil || len(got) != tc.want {
+			t.Errorf("%s: got %d messages err=%v, want %d", name, len(got), err, tc.want)
+		}
+		found, err := st.SearchMessages(t.Context(), SearchFilter{Query: "정오 메시지", Since: tc.since, Until: tc.until})
+		if err != nil || len(found) != tc.want {
+			t.Errorf("%s: search got %d messages err=%v, want %d", name, len(found), err, tc.want)
+		}
+	}
+}
+
+func TestUpsertChatsKeepsKnownName(t *testing.T) {
+	st := openTestStore(t, ":memory:")
+	for _, name := range []string{"(unknown)", "동아리", "(unknown)", ""} {
+		if _, err := st.UpsertChats(t.Context(), []model.Chat{{ID: 1, DisplayName: name}}, time.Unix(0, 0)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	chats, err := st.ListChats(t.Context(), "", 10)
+	if err != nil || len(chats) != 1 || chats[0].DisplayName != "동아리" {
+		t.Fatalf("got %+v err=%v", chats, err)
+	}
+	if status, err := st.SyncStatus(t.Context()); err != nil || status.AgentSeenAt == "" || status.LastSyncedAt != "" {
+		t.Fatalf("got %+v err=%v", status, err)
+	}
+}
+
+func TestSaveOAuthClientEvictsUnusedClients(t *testing.T) {
+	ctx := t.Context()
+	st := openTestStore(t, ":memory:")
+	save := func(id string, at int64) error {
+		return st.SaveOAuthClient(ctx, OAuthClient{ClientID: id, CreatedAt: at}, 3)
+	}
+	token := func(raw, client string, expires int64) {
+		t.Helper()
+		if err := st.SaveOAuthToken(ctx, raw, OAuthToken{Kind: "refresh", ClientID: client, ExpiresAt: expires}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exists := func(id string) bool {
+		c, err := st.GetOAuthClient(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c != nil
+	}
+
+	for i, id := range []string{"in-use", "logging-in", "idle"} {
+		if err := save(id, int64(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	token("t1", "in-use", 1000)
+	if err := st.SaveAuthRequest(ctx, "s", OAuthAuthRequest{ClientID: "logging-in", ExpiresAt: 1000}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := save("new", 10); err != nil {
+		t.Fatal(err)
+	}
+	if exists("idle") || !exists("in-use") || !exists("logging-in") || !exists("new") {
+		t.Fatal("expected only the idle client to be evicted")
+	}
+
+	token("t2", "logging-in", 1000)
+	token("t3", "new", 1000)
+	if err := save("one-too-many", 11); !errors.Is(err, ErrClientLimit) {
+		t.Fatalf("got %v, want ErrClientLimit", err)
+	}
+	// Once the tokens expire there is room again.
+	if err := save("later", 2000); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConcurrentWritersDoNotFail(t *testing.T) {
+	ctx := t.Context()
+	st := openTestStore(t, filepath.Join(t.TempDir(), "test.db"))
+	var wg sync.WaitGroup
+	for worker := range 8 {
+		wg.Go(func() {
+			for i := range 25 {
+				id := int64(worker*100 + i + 1)
+				if _, err := st.UpsertMessages(ctx, []model.Message{{LogID: id, Timestamp: "2026-12-21T01:00:00Z"}}, time.Unix(0, 0)); err != nil {
+					t.Errorf("upsert: %v", err)
+				}
+				code := fmt.Sprint("code-", id)
+				if err := st.SaveAuthCode(ctx, code, OAuthAuthCode{ExpiresAt: 100}); err != nil {
+					t.Errorf("save code: %v", err)
+				}
+				if got, err := st.ConsumeAuthCode(ctx, code, 0); err != nil || got == nil {
+					t.Errorf("consume code: %v %v", got, err)
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
