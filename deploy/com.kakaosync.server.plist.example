@@ -26,6 +26,9 @@
     <string>CHANGE_ME_SECRET</string>
     <key>KAKAOSYNC_ALLOWED_EMAILS</key>
     <string>you@example.com</string>
+    <!-- Comma-separated chat IDs the MCP tools may read; empty means all chats. -->
+    <key>KAKAOSYNC_ALLOWED_CHATS</key>
+    <string></string>
   </dict>
   <key>RunAtLoad</key>
   <true/>

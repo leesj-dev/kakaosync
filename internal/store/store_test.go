@@ -399,6 +399,10 @@ func TestOnlyChatsHidesOtherChats(t *testing.T) {
 				status.MaxLogID != maxLogID || status.OldestAt != tc.oldest || status.NewestAt != tc.newest {
 				t.Errorf("SyncStatus = %+v", status)
 			}
+			// It moves with every chat's messages, so a limited view omits it.
+			if (status.LastSyncedAt == "") != tc.st.Limited() {
+				t.Errorf("LastSyncedAt = %q, limited = %v", status.LastSyncedAt, tc.st.Limited())
+			}
 			// The agent resumes from the cursor, so it must keep covering every chat.
 			if cur, err := tc.st.Cursor(ctx); err != nil || cur.MaxLogID != 5 || cur.MessageCount != 5 {
 				t.Errorf("Cursor = %+v, %v", cur, err)
