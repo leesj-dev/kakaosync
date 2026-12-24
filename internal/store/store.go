@@ -420,8 +420,10 @@ func (s *Store) SyncStatus(ctx context.Context) (model.SyncStatus, error) {
 }
 
 // limitCursor replaces the archive-wide figures with those of the readable
-// chats. Cursor itself stays archive-wide, because the agent resumes from it.
+// chats. LastSyncedAt is cleared, since it moves when a hidden chat gets a
+// message. Cursor itself stays archive-wide, because the agent resumes from it.
 func (s *Store) limitCursor(ctx context.Context, cur *model.CursorResponse) error {
+	cur.LastSyncedAt = ""
 	conds, args := s.appendChatLimit([]string{"log_id < ?"}, []any{model.PlaceholderLogID}, "chat_id")
 	if err := s.db.QueryRowContext(ctx, `
 		SELECT COALESCE(MAX(log_id), 0), COUNT(*) FROM messages `+whereClause(conds), args...,

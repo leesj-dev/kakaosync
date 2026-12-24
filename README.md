@@ -128,7 +128,16 @@ ID는 `kakaocli chats --limit 200`에서 채팅방 이름 앞의 대괄호 안�
 sqlite3 -readonly ~/.kakaosync/kakaosync.db "SELECT id, display_name FROM chats WHERE display_name LIKE '%동아리%'"
 ```
 
-지정하지 않은 채팅방은 이름, 메시지, 검색 결과가 모두 MCP로 나가지 않습니다. ID를 직접 넣어 요청해도 마찬가지입니다. 새로 생긴 채팅방도 목록에 추가하기 전에는 보이지 않습니다. 목록에 숫자가 아닌 값이 있으면 서버가 시작되지 않습니다.
+[launchd로 자동 실행](#로그인할-때-자동-실행)하는 서버는 셸에서 `export`한 값을 읽지 않습니다. 이때는 `~/Library/LaunchAgents/com.kakaosync.server.plist`의 `EnvironmentVariables`에 `KAKAOSYNC_ALLOWED_CHATS`를 넣고, 다음 명령으로 다시 등록합니다. `kickstart`만으로는 바뀐 plist가 반영되지 않습니다.
+
+```bash
+launchctl bootout gui/$(id -u)/com.kakaosync.server
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.kakaosync.server.plist
+```
+
+제한이 적용되면 서버 로그에 `MCP tools limited to 2 chats`처럼 기록됩니다. `MCP tools can read every chat`이 보이면 설정이 전달되지 않은 것입니다.
+
+지정하지 않은 채팅방은 이름, 메시지, 검색 결과가 모두 MCP로 나가지 않습니다. ID를 직접 넣어 요청해도 마찬가지입니다. 새로 생긴 채팅방도 목록에 추가하기 전에는 보이지 않습니다. 숨긴 채팅방의 활동 시각이 드러나지 않도록 `get_sync_status`는 `last_synced_at`을 반환하지 않습니다. 목록에 숫자가 아닌 값이 있으면 서버가 시작되지 않습니다.
 
 이 설정은 MCP 조회에만 적용됩니다. 동기화는 그대로 모든 채팅방을 대상으로 하므로, 서버의 DB에는 나머지 대화도 저장됩니다.
 

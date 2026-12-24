@@ -26,7 +26,8 @@ const serverInstructions = "Read-only archive of the user's synced KakaoTalk con
 	"Messages marked is_deleted were deleted by their sender. This server cannot send messages."
 
 const limitedInstructions = " The user limited this server to selected chats, and the tools cover only those. " +
-	"If a chat or message seems to be missing, say that its chat may not be allowed instead of saying it does not exist."
+	"If a chat or message seems to be missing, say that its chat may not be allowed instead of saying it does not exist. " +
+	"get_sync_status omits last_synced_at; use agent_seen_at to tell whether syncing works."
 
 // Options configures the MCP server and HTTP transport.
 type Options struct {

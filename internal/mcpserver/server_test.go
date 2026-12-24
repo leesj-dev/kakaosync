@@ -149,7 +149,7 @@ func TestLimitedServerNeverMentionsOtherChats(t *testing.T) {
 		if !strings.Contains(text, tc.want) {
 			t.Errorf("%s %v = %s, want %q in it", tc.tool, tc.args, text, tc.want)
 		}
-		for _, hidden := range []string{"회사방", "철수", "회의", "2002", `"200"`} {
+		for _, hidden := range []string{"회사방", "철수", "회의", "2002", `"200"`, `"last_synced_at"`} {
 			if strings.Contains(text, hidden) {
 				t.Errorf("%s %v leaked %q: %s", tc.tool, tc.args, hidden, text)
 			}
