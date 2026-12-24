@@ -20,7 +20,8 @@ import (
 // Store wraps the SQLite database used for KakaoTalk message storage, FTS5
 // search, and OAuth token/client persistence.
 type Store struct {
-	db *sql.DB
+	db    *sql.DB
+	chats []int64 // the only chats reads may return; nil means all
 }
 
 // Open opens (or creates) the SQLite database at path and applies schema migrations.
@@ -58,6 +59,37 @@ func Open(path string) (*Store, error) {
 // Close closes the underlying database connection pool.
 func (s *Store) Close() error {
 	return s.db.Close()
+}
+
+// OnlyChats returns a view of the same database whose reads return nothing
+// from outside the given chats. An empty list hides every chat.
+func (s *Store) OnlyChats(ids []int64) *Store {
+	return &Store{db: s.db, chats: append([]int64{}, ids...)}
+}
+
+// Limited reports whether this is a view made by OnlyChats.
+func (s *Store) Limited() bool {
+	return s.chats != nil
+}
+
+// appendChatLimit confines a query to the chats this store may read. Every
+// query that returns chats or messages must go through it.
+func (s *Store) appendChatLimit(conds []string, args []any, column string) ([]string, []any) {
+	if s.chats == nil {
+		return conds, args
+	}
+	for _, id := range s.chats {
+		args = append(args, id)
+	}
+	marks := strings.TrimSuffix(strings.Repeat("?,", len(s.chats)), ",")
+	return append(conds, column+" IN ("+marks+")"), args
+}
+
+func whereClause(conds []string) string {
+	if len(conds) == 0 {
+		return ""
+	}
+	return "WHERE " + strings.Join(conds, " AND ")
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -364,6 +396,11 @@ func (s *Store) SyncStatus(ctx context.Context) (model.SyncStatus, error) {
 	if err != nil {
 		return model.SyncStatus{}, err
 	}
+	if s.Limited() {
+		if err := s.limitCursor(ctx, &cur); err != nil {
+			return model.SyncStatus{}, err
+		}
+	}
 	out := model.SyncStatus{
 		MaxLogID:     cur.MaxLogID,
 		MessageCount: cur.MessageCount,
@@ -373,11 +410,26 @@ func (s *Store) SyncStatus(ctx context.Context) (model.SyncStatus, error) {
 	if out.AgentSeenAt, err = s.meta(ctx, metaAgentSeen); err != nil {
 		return model.SyncStatus{}, err
 	}
+	conds, args := s.appendChatLimit(nil, nil, "chat_id")
+	where := whereClause(conds)
 	// Two subqueries, because SQLite only uses the index for a lone MIN or MAX.
-	err = s.db.QueryRowContext(ctx, `
-		SELECT COALESCE((SELECT MIN(timestamp) FROM messages), ''), COALESCE((SELECT MAX(timestamp) FROM messages), '')
-	`).Scan(&out.OldestAt, &out.NewestAt)
+	err = s.db.QueryRowContext(ctx, fmt.Sprintf(`
+		SELECT COALESCE((SELECT MIN(timestamp) FROM messages %[1]s), ''), COALESCE((SELECT MAX(timestamp) FROM messages %[1]s), '')
+	`, where), append(args, args...)...).Scan(&out.OldestAt, &out.NewestAt)
 	return out, err
+}
+
+// limitCursor replaces the archive-wide figures with those of the readable
+// chats. Cursor itself stays archive-wide, because the agent resumes from it.
+func (s *Store) limitCursor(ctx context.Context, cur *model.CursorResponse) error {
+	conds, args := s.appendChatLimit([]string{"log_id < ?"}, []any{model.PlaceholderLogID}, "chat_id")
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT COALESCE(MAX(log_id), 0), COUNT(*) FROM messages `+whereClause(conds), args...,
+	).Scan(&cur.MaxLogID, &cur.MessageCount); err != nil {
+		return err
+	}
+	conds, args = s.appendChatLimit(nil, nil, "id")
+	return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM chats `+whereClause(conds), args...).Scan(&cur.ChatCount)
 }
 
 // ListChats returns chats ordered by most recent message activity, optionally filtered by substring.
@@ -385,27 +437,23 @@ func (s *Store) ListChats(ctx context.Context, query string, limit int) ([]model
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	query = strings.TrimSpace(query)
 
-	var rows *sql.Rows
-	var err error
-	if query == "" {
-		rows, err = s.db.QueryContext(ctx, `
-			SELECT id, type, display_name, member_count, unread_count, last_message_at
-			FROM chats
-			ORDER BY last_message_at DESC, id DESC
-			LIMIT ?
-		`, limit)
-	} else {
-		pattern := "%" + escapeLike(query) + "%"
-		rows, err = s.db.QueryContext(ctx, `
-			SELECT id, type, display_name, member_count, unread_count, last_message_at
-			FROM chats
-			WHERE display_name LIKE ? ESCAPE '\'
-			ORDER BY last_message_at DESC, id DESC
-			LIMIT ?
-		`, pattern, limit)
+	var conds []string
+	var args []any
+	if query = strings.TrimSpace(query); query != "" {
+		conds = append(conds, `display_name LIKE ? ESCAPE '\'`)
+		args = append(args, "%"+escapeLike(query)+"%")
 	}
+	conds, args = s.appendChatLimit(conds, args, "id")
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
+		SELECT id, type, display_name, member_count, unread_count, last_message_at
+		FROM chats
+		%s
+		ORDER BY last_message_at DESC, id DESC
+		LIMIT ?
+	`, whereClause(conds)), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -447,12 +495,8 @@ func (s *Store) GetMessages(ctx context.Context, f MessageFilter) ([]model.Messa
 		conds = append(conds, "m.log_id < ?")
 		args = append(args, f.BeforeLogID)
 	}
+	conds, args = s.appendChatLimit(conds, args, "m.chat_id")
 	conds, args = appendTimeRange(conds, args, f.Since, f.Until)
-
-	where := ""
-	if len(conds) > 0 {
-		where = "WHERE " + strings.Join(conds, " AND ")
-	}
 	args = append(args, f.Limit)
 
 	q := fmt.Sprintf(`
@@ -468,7 +512,7 @@ func (s *Store) GetMessages(ctx context.Context, f MessageFilter) ([]model.Messa
 			LIMIT ?
 		)
 		ORDER BY log_id ASC
-	`, where)
+	`, whereClause(conds))
 
 	return s.scanMessages(ctx, q, args...)
 }
@@ -510,6 +554,7 @@ func (s *Store) SearchMessages(ctx context.Context, f SearchFilter) ([]model.Mes
 		conds = append(conds, "m.chat_id = ?")
 		args = append(args, f.ChatID)
 	}
+	conds, args = s.appendChatLimit(conds, args, "m.chat_id")
 	conds, args = appendTimeRange(conds, args, f.Since, f.Until)
 	args = append(args, f.Limit)
 

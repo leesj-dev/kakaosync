@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -305,4 +306,103 @@ func TestConcurrentWritersDoNotFail(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+func TestOnlyChatsHidesOtherChats(t *testing.T) {
+	st := openTestStore(t, ":memory:")
+	ctx := t.Context()
+	now := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	if _, err := st.UpsertChats(ctx, []model.Chat{
+		{ID: 100, DisplayName: "가족 모임"},
+		{ID: 200, DisplayName: "회사 모임"},
+		{ID: 300, DisplayName: "동네 모임"},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	for i, chatID := range []int64{200, 100, 300, 100, 200} {
+		upsert(t, st, model.Message{
+			LogID: int64(i + 1), ChatID: chatID, Text: "모임 장소 공지",
+			Timestamp: now.Add(time.Duration(i) * time.Hour).Format(time.RFC3339),
+		})
+	}
+
+	for _, tc := range []struct {
+		name           string
+		st             *Store
+		chats, logs    []int64
+		oldest, newest string
+	}{
+		{"all", st, []int64{300, 200, 100}, []int64{1, 2, 3, 4, 5}, "2026-12-25T00:00:00Z", "2026-12-25T04:00:00Z"},
+		{"one", st.OnlyChats([]int64{100}), []int64{100}, []int64{2, 4}, "2026-12-25T01:00:00Z", "2026-12-25T03:00:00Z"},
+		{"two", st.OnlyChats([]int64{100, 300}), []int64{300, 100}, []int64{2, 3, 4}, "2026-12-25T01:00:00Z", "2026-12-25T03:00:00Z"},
+		{"unknown", st.OnlyChats([]int64{999}), nil, nil, "", ""},
+		{"none", st.OnlyChats(nil), nil, nil, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, query := range []string{"", "모임"} {
+				chats, err := tc.st.ListChats(ctx, query, 10)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var ids []int64
+				for _, c := range chats {
+					ids = append(ids, c.ID)
+				}
+				if !slices.Equal(ids, tc.chats) {
+					t.Errorf("ListChats(%q) = %v, want %v", query, ids, tc.chats)
+				}
+			}
+
+			reads := map[string]func(chatID int64) ([]model.Message, error){
+				"GetMessages": func(chatID int64) ([]model.Message, error) {
+					return tc.st.GetMessages(ctx, MessageFilter{ChatID: chatID})
+				},
+				"SearchMessages/like": func(chatID int64) ([]model.Message, error) {
+					return tc.st.SearchMessages(ctx, SearchFilter{Query: "공지", ChatID: chatID, Since: now})
+				},
+				"SearchMessages/fts": func(chatID int64) ([]model.Message, error) {
+					return tc.st.SearchMessages(ctx, SearchFilter{Query: "모임 장소", ChatID: chatID, Since: now})
+				},
+			}
+			for name, read := range reads {
+				msgs, err := read(0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var logs []int64
+				for _, m := range msgs {
+					logs = append(logs, m.LogID)
+				}
+				slices.Sort(logs)
+				if !slices.Equal(logs, tc.logs) {
+					t.Errorf("%s = %v, want %v", name, logs, tc.logs)
+				}
+				// Asking for a hidden chat by ID must not reach it either.
+				msgs, err = read(200)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if visible := slices.Contains(tc.chats, 200); (len(msgs) > 0) != visible {
+					t.Errorf("%s of chat 200 returned %d messages, visible = %v", name, len(msgs), visible)
+				}
+			}
+
+			status, err := tc.st.SyncStatus(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var maxLogID int64
+			if len(tc.logs) > 0 {
+				maxLogID = tc.logs[len(tc.logs)-1]
+			}
+			if status.ChatCount != int64(len(tc.chats)) || status.MessageCount != int64(len(tc.logs)) ||
+				status.MaxLogID != maxLogID || status.OldestAt != tc.oldest || status.NewestAt != tc.newest {
+				t.Errorf("SyncStatus = %+v", status)
+			}
+			// The agent resumes from the cursor, so it must keep covering every chat.
+			if cur, err := tc.st.Cursor(ctx); err != nil || cur.MaxLogID != 5 || cur.MessageCount != 5 {
+				t.Errorf("Cursor = %+v, %v", cur, err)
+			}
+		})
+	}
 }

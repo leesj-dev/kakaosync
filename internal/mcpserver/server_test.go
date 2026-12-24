@@ -95,6 +95,68 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 	}
 }
 
+func TestLimitedServerNeverMentionsOtherChats(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Now().UTC()
+	_, _ = st.UpsertChats(ctx, []model.Chat{{ID: 100, DisplayName: "가족방"}, {ID: 200, DisplayName: "회사방"}}, now)
+	_, _ = st.UpsertMessages(ctx, []model.Message{
+		{LogID: 1001, ChatID: 100, Sender: "영희", Text: "저녁 약속 장소", Timestamp: now.Format(time.RFC3339)},
+		{LogID: 2002, ChatID: 200, Sender: "철수", Text: "회의 약속 장소", Timestamp: now.Format(time.RFC3339)},
+	}, now)
+
+	tServer, tClient := mcp.NewInMemoryTransports()
+	serverSession, err := NewServer(st.OnlyChats([]int64{100}), "test").Connect(ctx, tServer, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer func() { _ = serverSession.Close() }()
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil).Connect(ctx, tClient, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+
+	if got := session.InitializeResult().Instructions; !strings.HasSuffix(got, limitedInstructions) {
+		t.Errorf("instructions do not mention the limit: %q", got)
+	}
+
+	for _, tc := range []struct {
+		tool, want string
+		args       map[string]any
+	}{
+		{"list_chats", "가족방", map[string]any{}},
+		{"list_chats", "", map[string]any{"query": "회사"}},
+		{"get_messages", "저녁", map[string]any{}},
+		{"get_messages", "", map[string]any{"chat_id": "200"}},
+		{"get_messages", "저녁", map[string]any{"chat_id": "-200"}},
+		{"search_messages", "저녁", map[string]any{"query": "약속"}},
+		{"search_messages", "저녁", map[string]any{"query": "약속 장소"}},
+		{"search_messages", "", map[string]any{"query": "약속 장소", "chat_id": "200"}},
+		{"get_recent_messages", "저녁", map[string]any{}},
+		{"get_sync_status", `"message_count":1`, map[string]any{}},
+	} {
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tc.tool, Arguments: tc.args})
+		if err != nil || res.IsError {
+			t.Fatalf("%s %v: err=%v res=%+v", tc.tool, tc.args, err, res)
+		}
+		text := res.Content[0].(*mcp.TextContent).Text
+		if !strings.Contains(text, tc.want) {
+			t.Errorf("%s %v = %s, want %q in it", tc.tool, tc.args, text, tc.want)
+		}
+		for _, hidden := range []string{"회사방", "철수", "회의", "2002", `"200"`} {
+			if strings.Contains(text, hidden) {
+				t.Errorf("%s %v leaked %q: %s", tc.tool, tc.args, hidden, text)
+			}
+		}
+	}
+}
+
 func TestParseTimeRange(t *testing.T) {
 	kst := time.FixedZone("KST", 9*3600)
 	now := time.Date(2026, 12, 22, 15, 0, 0, 0, kst)

@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -33,8 +35,14 @@ func main() {
 		googleSecret = flag.String("google-client-secret", os.Getenv("KAKAOSYNC_GOOGLE_CLIENT_SECRET"), "Google OAuth client secret")
 		allowedCSV   = flag.String("allowed-emails", os.Getenv("KAKAOSYNC_ALLOWED_EMAILS"), "Comma-separated Google email allowlist for OAuth")
 		redirectsCSV = flag.String("allowed-redirect-uris", os.Getenv("KAKAOSYNC_ALLOWED_REDIRECT_URIS"), "Optional comma-separated OAuth redirect URI allowlist (defaults to Claude/ChatGPT)")
+		chatsCSV     = flag.String("allowed-chats", os.Getenv("KAKAOSYNC_ALLOWED_CHATS"), "Comma-separated chat IDs the MCP tools may read (defaults to all chats)")
 	)
 	flag.Parse()
+
+	allowedChats, err := parseChatIDs(*chatsCSV)
+	if err != nil {
+		log.Fatalf("--allowed-chats / KAKAOSYNC_ALLOWED_CHATS: %v", err)
+	}
 
 	st, err := store.Open(*dbPath)
 	if err != nil {
@@ -44,6 +52,15 @@ func main() {
 
 	if strings.TrimSpace(*ingestToken) == "" && !isLoopbackBind(*ingestAddr) {
 		log.Fatal("refusing non-loopback --ingest-addr without --ingest-token / KAKAOSYNC_INGEST_TOKEN")
+	}
+
+	// Only MCP reads are limited; the agent keeps syncing every chat.
+	mcpStore := st
+	if allowedChats != nil {
+		mcpStore = st.OnlyChats(allowedChats)
+		log.Printf("MCP tools limited to %d chats", len(allowedChats))
+	} else {
+		log.Printf("MCP tools can read every chat (set --allowed-chats to limit them)")
 	}
 
 	var gw *oauth.Gateway
@@ -75,7 +92,7 @@ func main() {
 	mcpSrv := &http.Server{
 		Addr: *mcpAddr,
 		Handler: mcpserver.HTTPHandler(mcpserver.Options{
-			Store:       st,
+			Store:       mcpStore,
 			Version:     version,
 			StaticToken: *mcpToken,
 			OAuth:       gw,
@@ -131,6 +148,26 @@ func splitCSV(raw string) []string {
 		}
 	}
 	return out
+}
+
+// parseChatIDs reads a comma-separated list of chat IDs; nil means no limit.
+// A list with anything else in it is an error, so a typo cannot widen access.
+func parseChatIDs(raw string) ([]int64, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var ids []int64
+	for _, part := range splitCSV(raw) {
+		id, err := strconv.ParseInt(part, 10, 64)
+		if err != nil || id <= 0 {
+			return nil, fmt.Errorf("%q is not a chat ID", part)
+		}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil, errors.New("no chat IDs in the list")
+	}
+	return ids, nil
 }
 
 func isLoopbackBind(addr string) bool {
