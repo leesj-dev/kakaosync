@@ -25,6 +25,9 @@ const serverInstructions = "Read-only archive of the user's synced KakaoTalk con
 	"(read in the server's time zone), or a relative age such as 24h or 7d. " +
 	"Messages marked is_deleted were deleted by their sender. This server cannot send messages."
 
+const limitedInstructions = " The user limited this server to selected chats, and the tools cover only those. " +
+	"If a chat or message seems to be missing, say that its chat may not be allowed instead of saying it does not exist."
+
 // Options configures the MCP server and HTTP transport.
 type Options struct {
 	Store       *store.Store
@@ -38,11 +41,15 @@ func NewServer(st *store.Store, version string) *mcp.Server {
 	if version == "" {
 		version = "0.1.0"
 	}
+	instructions := serverInstructions
+	if st.Limited() {
+		instructions += limitedInstructions
+	}
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    "kakaosync",
 		Version: version,
 	}, &mcp.ServerOptions{
-		Instructions: serverInstructions,
+		Instructions: instructions,
 	})
 
 	ro := &mcp.ToolAnnotations{

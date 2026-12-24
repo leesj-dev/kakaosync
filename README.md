@@ -114,6 +114,24 @@ kakaosync --server http://127.0.0.1:8787 --backfill
 https://mcp.example.com/mcp
 ```
 
+### 읽을 수 있는 채팅방 제한(선택)
+
+기본값에서는 연결한 앱이 모든 채팅방을 읽을 수 있습니다. 필요한 채팅방만 보여 주려면 서버에 채팅방 ID를 쉼표로 구분해 지정하고 `kakaomcp`를 다시 시작합니다.
+
+```bash
+export KAKAOSYNC_ALLOWED_CHATS="123456789012345678,234567890123456789"
+```
+
+ID는 `kakaocli chats --limit 200`에서 채팅방 이름 앞의 대괄호 안에 표시됩니다. 서버에 저장된 목록에서 이름으로 찾을 수도 있습니다.
+
+```bash
+sqlite3 -readonly ~/.kakaosync/kakaosync.db "SELECT id, display_name FROM chats WHERE display_name LIKE '%동아리%'"
+```
+
+지정하지 않은 채팅방은 이름, 메시지, 검색 결과가 모두 MCP로 나가지 않습니다. ID를 직접 넣어 요청해도 마찬가지입니다. 새로 생긴 채팅방도 목록에 추가하기 전에는 보이지 않습니다. 목록에 숫자가 아닌 값이 있으면 서버가 시작되지 않습니다.
+
+이 설정은 MCP 조회에만 적용됩니다. 동기화는 그대로 모든 채팅방을 대상으로 하므로, 서버의 DB에는 나머지 대화도 저장됩니다.
+
 ### 로그인할 때 자동 실행
 
 [`deploy/`](deploy)에 launchd 예시가 있습니다. `.example`을 뗀 이름으로 `~/Library/LaunchAgents/`에 복사하고, 경로와 토큰을 채운 뒤 등록합니다. 로그가 저장될 `~/.kakaosync` 폴더도 있어야 합니다. 비밀값이 들어가므로 파일 권한은 `600`으로 설정하세요.
@@ -160,7 +178,7 @@ kakaosync --server http://127.0.0.1:8787 --resync
 ## 개인정보
 
 - 서버의 DB에는 대화 내용이 **암호화되지 않은 상태로** 저장됩니다. 디스크 암호화를 켜고, DB 파일과 백업을 다른 사람이 읽을 수 없게 관리하세요.
-- Claude나 ChatGPT가 조회한 메시지는 해당 서비스로 전송됩니다.
+- Claude나 ChatGPT가 조회한 메시지는 해당 서비스로 전송됩니다. 일부 채팅방만 보여 주려면 `KAKAOSYNC_ALLOWED_CHATS`를 설정하세요.
 - 상대방이 삭제한 메시지도 본문이 남아 있으면 그대로 보관하고, `is_deleted`로 표시합니다.
 - 대화에는 다른 사람의 개인정보도 들어 있습니다. 본인 계정에만 사용하고 결과를 공유할 때 주의하세요.
 
@@ -186,6 +204,7 @@ kakaosync --server http://127.0.0.1:8787 --resync
 | `KAKAOSYNC_GOOGLE_CLIENT_ID` | `kakaomcp` | Google OAuth 클라이언트 ID |
 | `KAKAOSYNC_GOOGLE_CLIENT_SECRET` | `kakaomcp` | Google OAuth 클라이언트 보안 비밀 |
 | `KAKAOSYNC_ALLOWED_EMAILS` | `kakaomcp` | 접근을 허용할 이메일(쉼표로 구분) |
+| `KAKAOSYNC_ALLOWED_CHATS` | `kakaomcp` | MCP로 읽을 수 있는 채팅방 ID(쉼표로 구분). 기본값은 모든 채팅방 |
 | `KAKAOSYNC_ALLOWED_REDIRECT_URIS` | `kakaomcp` | 허용할 OAuth 콜백 주소. 기본값은 Claude와 ChatGPT |
 | `KAKAOSYNC_MCP_TOKEN` | `kakaomcp` | Google 로그인 없이 접속할 때 쓰는 고정 토큰(선택) |
 
